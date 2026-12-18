@@ -6,6 +6,7 @@ Requires NumPy, SciPy and NiBabel. Uses LFsim's existing Kea .3d reader.
 import argparse
 import json
 import struct
+import sys
 from pathlib import Path
 
 import nibabel as nib
@@ -29,11 +30,13 @@ def load_volume(path):
     return image, data, spacing
 
 
-def degrade(image, data, spacing, resolution):
+def degrade(image, data, spacing, resolution, *, psf_scale=1.0):
+    if not np.isfinite(psf_scale) or psf_scale < 0:
+        raise ValueError("PSF multiplier must be finite and nonnegative.")
     ratio = resolution / spacing
     # Approximate the additional acquisition blur using Gaussian variance
     # subtraction, with source and target spacing as nominal FWHM proxies.
-    sigma = np.sqrt(np.maximum(ratio**2 - 1, 0)) / np.sqrt(8 * np.log(2))
+    sigma = psf_scale * np.sqrt(np.maximum(ratio**2 - 1, 0)) / np.sqrt(8 * np.log(2))
     filtered = ndimage.gaussian_filter(data, sigma, mode="nearest")
     shape = np.maximum(1, np.floor(np.asarray(data.shape) / ratio + 0.5)).astype(int)
     offset = (np.asarray(data.shape) - 1 - ratio * (shape - 1)) / 2
@@ -50,6 +53,25 @@ def degrade(image, data, spacing, resolution):
     transform[:3, :3] = np.diag(ratio)
     transform[:3, 3] = offset
     return native, image.affine @ transform, sigma * spacing
+
+
+def report_sampling(
+    source_shape, spacing, output_shape, resolution, sigma_mm, psf_scale
+):
+    record = {
+        "axis_order": "canonical source voxel axes",
+        "source_shape": list(source_shape),
+        "source_spacing_mm": spacing.tolist(),
+        "output_shape": list(output_shape),
+        "output_spacing_mm": resolution.tolist(),
+        "sampling_factors": (resolution / spacing).tolist(),
+        "interpolation": "linear (order 1), center-aligned affine, zero outside source",
+        "psf_scale": psf_scale,
+        "added_gaussian_sigma_mm": sigma_mm.tolist(),
+        "added_gaussian_fwhm_mm": (sigma_mm * np.sqrt(8 * np.log(2))).tolist(),
+    }
+    print("LFsim sampling: " + json.dumps(record), file=sys.stderr, flush=True)
+    return record
 
 
 def noise_power(root):
@@ -149,6 +171,12 @@ def main():
     parser.add_argument(
         "--noise-mask", type=Path, help="Optional binary air mask on the reference grid"
     )
+    parser.add_argument(
+        "--psf-scale",
+        type=float,
+        default=1.0,
+        help="Multiplier on added Gaussian PSF width (1 preserves baseline; 0 disables added blur)",
+    )
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
     try:
@@ -175,7 +203,12 @@ def main():
                     "Noise mask must be binary and match reference shape and affine."
                 )
             mask = mask_values > 0
-        clean, affine, added_fwhm = degrade(source_image, source, spacing, resolution)
+        clean, affine, sigma_mm = degrade(
+            source_image, source, spacing, resolution, psf_scale=args.psf_scale
+        )
+        sampling = report_sampling(
+            source.shape, spacing, clean.shape, resolution, sigma_mm, args.psf_scale
+        )
         measured_sigma, count = reference_sigma(reference, mask)
         apparent_snr = signal_proxy(reference) / measured_sigma
         sigma = signal_proxy(clean) / apparent_snr
@@ -197,7 +230,8 @@ def main():
             "output_affine_ras_mm": affine.tolist(),
             "output_spacing_mm": resolution.tolist(),
             "reference_spacing_mm": reference_spacing.tolist(),
-            "added_gaussian_fwhm_mm": (added_fwhm * np.sqrt(8 * np.log(2))).tolist(),
+            "added_gaussian_fwhm_mm": sampling["added_gaussian_fwhm_mm"],
+            "sampling": sampling,
             "grid": "canonical source orientation and center, no registration",
             "noise_model": "Kea repeat-difference spectral shape, independent complex Gaussian bins",
             "noise_axis_assumption": "Kea read/phase1/phase2 map to output voxel axes 0/1/2",
